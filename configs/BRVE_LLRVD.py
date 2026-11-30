@@ -107,7 +107,7 @@ lr_config = dict(
 
 checkpoint_config = dict(interval=2000, save_optimizer=True, by_epoch=False)
 # remove gpu_collect=True in non distributed training
-evaluation = dict(interval=2000, save_image=False, gpu_collect=True)
+evaluation = dict(interval=2000, save_image=False)
 log_config = dict(
     interval=50,
     hooks=[

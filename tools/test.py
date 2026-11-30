@@ -110,7 +110,7 @@ def main():
     args.save_image = args.save_path is not None
     empty_cache = cfg.get('empty_cache', False)
     if not distributed:
-        _ = load_checkpoint(model, args.checkpoint, map_location='cpu')
+        _ = load_checkpoint(model, args.checkpoint, map_location='cpu', strict=True)
         model = MMDataParallel(model, device_ids=[0])
         outputs = single_gpu_test(
             model,
@@ -129,7 +129,8 @@ def main():
         _ = load_checkpoint(
             model,
             args.checkpoint,
-            map_location=lambda storage, loc: storage.cuda(device_id))
+            map_location=lambda storage, loc: storage.cuda(device_id),
+            strict=True)
         outputs = multi_gpu_test(
             model,
             data_loader,
@@ -151,6 +152,7 @@ def main():
         # save result pickle
         if args.out:
             print('writing results to {}'.format(args.out))
+            mmcv.mkdir_or_exist(os.path.dirname(os.path.abspath(args.out)))
             mmcv.dump(outputs, args.out)
 
 

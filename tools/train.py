@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import argparse
+from pprint import pformat
 import copy
 import os
 import os.path as osp
@@ -58,7 +59,7 @@ def parse_args():
         choices=['none', 'pytorch', 'slurm', 'mpi'],
         default='none',
         help='job launcher')
-    parser.add_argument('--local_rank', type=int, default=0)
+    parser.add_argument('--local_rank', '--local-rank', type=int, default=0)
     parser.add_argument(
         '--autoscale-lr',
         action='store_true',
@@ -119,7 +120,6 @@ def main():
     # log some basic info
     logger.info('Distributed training: {}'.format(distributed))
     logger.info('mmedit Version: {}'.format(__version__))
-    logger.info('Config:\n{}'.format(cfg.text))
 
     # set random seeds
     seed = init_random_seed(args.seed)
@@ -128,6 +128,14 @@ def main():
         seed, args.deterministic))
     set_random_seed(seed, deterministic=args.deterministic)
     cfg.seed = seed
+
+    if cfg.get('exp_name', None) is None:
+        cfg['exp_name'] = osp.splitext(osp.basename(cfg.work_dir))[0]
+    # MMCV 1.x pretty_text depends on a removed YAPF argument.
+    resolved_config = '\n\n'.join(
+        '{} = {}'.format(key, pformat(value, width=100))
+        for key, value in cfg._cfg_dict.to_dict().items()) + '\n'
+    logger.info('Config:\n' + resolved_config)
 
     model = build_model(
         cfg.model, train_cfg=cfg.train_cfg, test_cfg=cfg.test_cfg)
@@ -142,7 +150,7 @@ def main():
         # checkpoints as meta data
         cfg.checkpoint_config.meta = dict(
             mmedit_version=__version__,
-            config=cfg.text,
+            config=resolved_config,
         )
 
     # meta information
@@ -153,6 +161,11 @@ def main():
     meta['mmedit Version'] = __version__
     meta['seed'] = seed
     meta['env_info'] = env_info
+
+    if not distributed or dist.get_rank() == 0:
+        with open(osp.join(cfg.work_dir, f'{timestamp}_resolved_config.py'),
+                  'w', encoding='utf-8') as config_file:
+            config_file.write(resolved_config)
 
     # add an attribute for visualization convenience
     train_model(

@@ -13,7 +13,18 @@ def to_tensor(lq, gt):
     return lq, gt
 
 
-def rescale(lq, gt, ratio):
+def rescale(lq, gt, ratio, input_normalized=False):
+    if input_normalized:
+        lq = lq.astype(np.float32, copy=True)
+        gt = gt.astype(np.float32, copy=True)
+
+        for name, x in [('lq', lq), ('gt', gt)]:
+            if x.size == 0 or not np.isfinite(x).all():
+                raise ValueError(f'{name}: empty data or NaN/Inf')
+            if x.min() < 0.0 or x.max() > 1.0:
+                raise ValueError(f'{name}: expected normalized data in [0, 1]')
+
+        return lq, gt
     black_level = 512
     white_level = 15360
 
@@ -30,16 +41,21 @@ def rescale(lq, gt, ratio):
 
 @PIPELINES.register_module()
 class LLRVDTrainPipeline:
-    def __init__(self, crop_size, flip_ratio=[0.5, 0.5, 0.5], transpose_ratio=0.5, rescale_ratio=1.0):
+    def __init__(self, crop_size, flip_ratio=[0.5, 0.5, 0.5], transpose_ratio=0.5, rescale_ratio=1.0, input_normalized=False):
         self.crop_size = crop_size
         self.flip_ratio = flip_ratio
         self.transpose_ratio = transpose_ratio
         self.rescale_ratio = rescale_ratio
+        self.input_normalized = input_normalized
 
     def crop(self, lq, gt, num_input_frames, sequence_length):
         data_h, data_w = lq.shape[1], lq.shape[2]
         crop_h, crop_w = self.crop_size
 
+        if num_input_frames is None or not 1 <= num_input_frames <= sequence_length:
+            raise ValueError('num_input_frames must fit the input sequence')
+        if crop_h > data_h or crop_w > data_w:
+            raise ValueError('Training crop exceeds packed RAW dimensions')
         start_frame = np.random.randint(0, sequence_length - num_input_frames + 1)
         h_offset = np.random.randint(0, data_h - crop_h + 1)
         w_offset = np.random.randint(0, data_w - crop_w + 1)
@@ -70,7 +86,7 @@ class LLRVDTrainPipeline:
         lq, gt = self.flip(cropped_lq, cropped_gt)
         lq, gt = self.transposeHW(lq, gt)
         ratio = float(results['key'].split('/')[1])
-        lq, gt = rescale(lq, gt, ratio)
+        lq, gt = rescale(lq, gt, ratio, self.input_normalized)
         lq, gt = to_tensor(lq, gt)
 
         return dict(lq=lq, gt=gt,
@@ -82,14 +98,17 @@ class LLRVDTrainPipeline:
 
 @PIPELINES.register_module()
 class LLRVDValPipeline:
-    def __init__(self, crop_size, val_num):
+    def __init__(self, crop_size, val_num, input_normalized=False):
         self.crop_size = crop_size
         self.val_num = val_num
+        self.input_normalized = input_normalized
 
     def crop(self, lq, gt, num_input_frames):
         data_h, data_w = lq.shape[1], lq.shape[2]
         crop_h, crop_w = self.crop_size
 
+        if crop_h > data_h or crop_w > data_w:
+            raise ValueError('Validation crop exceeds packed RAW dimensions')
         start_frame = 0
         h_offset = (data_h//2) - (crop_h//2)
         w_offset = (data_w//2) - (crop_w//2)
@@ -102,7 +121,7 @@ class LLRVDValPipeline:
     def __call__(self, results):
         lq, gt, start_frame = self.crop(results['lq'], results['gt'], self.val_num)
         ratio = float(results['key'].split('/')[1])
-        lq, gt = rescale(lq, gt, ratio)
+        lq, gt = rescale(lq, gt, ratio, self.input_normalized)
         lq, gt = to_tensor(lq, gt)
 
         return dict(lq=lq, gt=gt,
@@ -114,12 +133,12 @@ class LLRVDValPipeline:
 
 @PIPELINES.register_module()
 class LLRVDTestPipeline:
-    def __init__(self):
-        pass
+    def __init__(self, input_normalized=False):
+        self.input_normalized = input_normalized
         
     def __call__(self, results):
         ratio = float(results['key'].split('/')[1])
-        lq, gt = rescale(results['lq'], results['gt'], ratio)
+        lq, gt = rescale(results['lq'], results['gt'], ratio, self.input_normalized)
         lq, gt = to_tensor(lq, gt)
 
         return dict(lq=lq, gt=gt,

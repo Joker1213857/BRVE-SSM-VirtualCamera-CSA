@@ -11,6 +11,8 @@ from mmedit.utils import get_root_logger
 
 from .DABC import BinaryConv2dSkip1x1, BNNDownSample, BNNUpSample, BNNSkipUpSample
 from .DABC import DABCConv2d as BinaryConv2d
+from .video_csa import VideoCSA
+from .bounded_camera import BoundedCamera
 
 import pdb
 
@@ -73,7 +75,8 @@ def load_checkpoint(
             {re.sub(p, r, k): v
             for k, v in state_dict.items()})
         
-    state_dict.pop('step_counter')
+    # state_dict.pop('step_counter')
+    state_dict.pop('step_counter', None)
 
     # Keep metadata in state_dict
     state_dict._metadata = metadata
@@ -385,11 +388,23 @@ class ShiftEncoder(nn.Module):
         return out[:, 0, :, :, :], out[:, 1, :, :, :], out[:, 2, :, :, :]
 
 
+class ShiftClipEncoder(ShiftEncoder):
+    """沿用原版三帧递推，保留 stage1 的参数名，供无 CSA 和有 CSA 两组共用。"""
+
+    def forward(self, feats):
+        if feats.size(1) < 3:
+            return feats
+        left, middle = feats[:, 0], feats[:, 1]
+        outputs = []
+        for right in feats[:, 2:].unbind(1):
+            out, left, middle = super().forward(torch.stack((left, middle, right), dim=1))
+            outputs.append(out)
+        return torch.stack(outputs + [left, middle], dim=1)
+
+
 @BACKBONES.register_module()
 class BNNVD(nn.Module):
-    """ Binarized Video Denoising
-    ShiftBlock2 有4个encoder
-    """
+    """ Binarized Video Denoising with VideoSSM and VideoCSA """
 
     def __init__(self,
                  in_channels=4,
@@ -399,15 +414,30 @@ class BNNVD(nn.Module):
                  unet_n_feat=[24, 48, 96],
                  unet_n_block=[1, 3, 3],
                  stage1_n_feat=[24, 48, 48, 48],
-                 task='Raw2Raw'):
+                 task='Raw2Raw',
+                 use_csa=False,
+                 freeze_backbone=False,
+                 spatial_context=False, camera_condition=False, camera_bank=False, include_sidd=False,
+                 use_shift_encoder=False):
 
         super().__init__()
         self.in_channels = in_channels
         self.mid_channels = mid_channels
         self.task = task
+        if camera_condition and not use_csa:
+            raise ValueError("camera_condition requires use_csa")
+        if camera_bank and not camera_condition:
+            raise ValueError('camera_bank requires camera_condition')
+        self.camera_bank = camera_bank
+        self.include_sidd = include_sidd
+        self.camera_condition = camera_condition
+        self.use_csa = use_csa
+        self.freeze_backbone = freeze_backbone
+        if freeze_backbone and not use_csa:
+            raise ValueError('freeze_backbone requires use_csa=True')
 
         # 按照BBCU的方法初始化一个k，固定值
-        self.k = self.k = (130*mid_channels) / 64.0
+        self.k = (130 * mid_channels) / 64.0
         self.feat_extract = DABCWithInputConv(in_channels, mid_channels, feat_extract_blocks)
 
         self.stage0 = make_layer(
@@ -416,9 +446,15 @@ class BNNVD(nn.Module):
             n_block=unet_n_block
         )
 
-        self.stage1 = ShiftEncoder(stage1_n_feat)
+        if use_shift_encoder:
+            if spatial_context:
+                raise ValueError('spatial_context is only defined for the SSM encoder')
+            self.stage1 = ShiftClipEncoder(stage1_n_feat)
+        else:
+            from .video_ssm import VideoSSMBlock
+            self.stage1 = VideoSSMBlock(d_model=mid_channels, spatial_context=spatial_context)
 
-        self.fusion = BinaryConv2dSkip1x1(3*mid_channels, mid_channels, 3)
+        self.fusion = BinaryConv2dSkip1x1(3 * mid_channels, mid_channels, 3)
         self.stage2 = make_layer(
             BNNUnet, num_unets,
             n_feat=unet_n_feat,
@@ -427,87 +463,105 @@ class BNNVD(nn.Module):
 
         self.conv_out = nn.Conv2d(mid_channels, 4, 3, 1, 1, bias=True)
 
-    def forward_test(self, lqs):
-        """
-        Without feature cache
-        """
+        # 挂载 3 处轻量级 Video-CSA 跨相机适配器 (浅层特征后、SSM时序建模后、解码输出前)
+        if self.use_csa:
+            self.csa_feat = VideoCSA(channels=mid_channels, camera_condition=camera_condition)
+            self.csa_ssm = VideoCSA(channels=mid_channels)
+            self.csa_out = VideoCSA(channels=mid_channels)
+            if camera_bank:
+                # 三个位置各有机型专属 CSA；原来的三个 CSA 专门学习真实 RAW。
+                self.virtual_adapters = nn.ModuleList([
+                    nn.ModuleList([VideoCSA(mid_channels) for _ in range(3)])
+                    for _ in BoundedCamera.profile_names(include_sidd)])
 
-        n, t, c, h, w = lqs.size()
-        lqs = lqs * self.k
+        if self.freeze_backbone:
+            self.freeze_for_csa_finetune()
 
-        feat_in_l = self.feat_extract(lqs[:, 0, :, :, :])
-        feat_l = self.stage0(feat_in_l)
-        feat_in_m = self.feat_extract(lqs[:, 1, :, :, :])
-        feat_m = self.stage0(feat_in_m)
+    def freeze_for_csa_finetune(self):
+        """微调阶段调用：冻结预训练 BNNVD+VideoSSM 主干，仅训练轻量级 Video-CSA 适配器"""
+        for name, param in self.named_parameters():
+            if 'csa_' in name:
+                param.requires_grad = True
+            else:
+                param.requires_grad = False
 
-        outputs = []
+    # def forward_test(self, lqs, win_t=10, overlap_t=5):
+    #     """
+    #     测试阶段采用时序重叠滑窗 (默认窗口长度 win_t=10，严格对齐训练时的 10 帧序列长度)，
+    #     消除 Mamba 在长视频测试时的时序长度外推衰减。
+    #     """
+    #     n, t, c, h, w = lqs.size()
+    #     if t <= win_t:
+    #         return self.forward(lqs)
 
-        for i in range(2, t):
-            feat_in_r = self.feat_extract(lqs[:, i, :, :, :])
-            feat_r = self.stage0(feat_in_r)
-            feat_in = feat_in_l.clone()
-            feat_stage0 = feat_l.clone()
-            feat_stage1, feat_l, feat_m = self.stage1(torch.stack([feat_l, feat_m, feat_r], dim=1))
-            feat_in_l = feat_in_m
-            feat_in_m = feat_in_r
-            fusion_in = torch.cat([feat_in, feat_stage0, feat_stage1], dim=1)
-            out = lqs + self.conv_out(self.stage2(self.fusion(fusion_in)))
-            outputs.append(out)
-        
-        outputs = torch.stack(outputs, dim=1)
-        return outputs / self.k
+    #     out_sum = torch.zeros_like(lqs[:, :, :4, :, :])
+    #     count = torch.zeros((n, t, 1, 1, 1), device=lqs.device, dtype=lqs.dtype)
 
+    #     stride = max(1, win_t - overlap_t)
+    #     starts = list(range(0, t - win_t + 1, stride))
+    #     if starts[-1] != t - win_t:
+    #         starts.append(t - win_t)
 
-    def forward(self, lqs):
-        """Forward function for BasicVSR++.
+    #     for s in starts:
+    #         clip_lq = lqs[:, s:s + win_t, :, :, :]
+    #         clip_out = self.forward(clip_lq)
+    #         out_sum[:, s:s + win_t] += clip_out
+    #         count[:, s:s + win_t] += 1.0
+
+    #     return out_sum / count
+
+    def forward(self, lqs, camera_params=None, camera_id=None):
+        """Forward function.
 
         Args:
             lqs (tensor): Input low quality (LQ) sequence with
                 shape (n, t, c, h, w).
 
         Returns:
-            Tensor: Output HR sequence with shape (n, t, c, 4h, 4w).
+            Tensor: Output HR sequence with shape (n, t, c, h, w).
         """
+        if camera_id is not None and (not self.camera_bank or not 0 <= camera_id < len(self.virtual_adapters)):
+            raise ValueError('Unknown virtual camera branch')
+        if self.use_csa:
+            shallow, temporal, out_adapter = ((self.csa_feat, self.csa_ssm, self.csa_out)
+                                               if camera_id is None else self.virtual_adapters[camera_id])
+        if camera_params is not None and not self.camera_condition:
+            raise ValueError("Enable camera_condition to pass camera_params")
         n, t, c, h, w = lqs.size()
         lqs = lqs * self.k
 
-        # stage0 feature extraction
+        # 1. 浅层特征提取 + CSA 传感器底层噪声分布校准
         feat_in = self.feat_extract(lqs.view(-1, c, h, w))
+        if self.use_csa:
+            feat_in = shallow(feat_in, num_frames=t, camera_params=camera_params,
+                              condition_layer=self.csa_feat.noise_affine)
+
+        # 2. Stage0 空间特征编码
         stage0_feat = self.stage0(feat_in)
         stage0_feat = stage0_feat.view(n, t, -1, h, w)
 
-        # stage1 shift enoder
-        stage1_feat = []
-        feat_l = stage0_feat[:, 0, :, :, :]
-        feat_m = stage0_feat[:, 1, :, :, :]
+        # 3. Stage1 Video-SSM 多帧时序状态空间扫描 + CSA 帧间相关性校准
+        stage1_feat = self.stage1(stage0_feat)
+        if self.use_csa:
+            stage1_feat = temporal(stage1_feat)
 
-        for i in range(2, t):
-            feat_r = stage0_feat[:, i, :, :, :]
-            out, feat_l, feat_m = self.stage1(torch.stack([feat_l, feat_m, feat_r], dim=1))
-            stage1_feat.append(out)
+        # 4. Stage2 时空特征融合与解码 + CSA 输出残差校准
+        fusion_in = torch.cat([feat_in, stage0_feat.view(n * t, -1, h, w), stage1_feat.view(n * t, -1, h, w)], dim=1)
+        stage2_feat = self.stage2(self.fusion(fusion_in))
+        if self.use_csa:
+            stage2_feat = out_adapter(stage2_feat, num_frames=t)
 
-        stage1_feat.append(feat_l)
-        stage1_feat.append(feat_m)
-        stage1_feat = torch.stack(stage1_feat, dim=1)
-
-        # stage2
-        fusion_in = torch.cat([feat_in, stage0_feat.view(n*t, -1, h, w), stage1_feat.view(n*t, -1, h, w)], dim=1)
-        out = lqs[:, :, :4, :, :] + self.conv_out(self.stage2(self.fusion(fusion_in))).view(n, t, -1, h, w)
+        out = lqs[:, :, :4, :, :] + self.conv_out(stage2_feat).view(n, t, -1, h, w)
 
         return out / self.k
 
-    def init_weights(self, pretrained=None, strict=True):
-        """Init weights for models.
-
-        Args:
-            pretrained (str, optional): Path for pretrained weights. If given
-                None, pretrained weights will not be loaded. Default: None.
-            strict (bool, optional): Whether strictly load the pretrained
-                model. Default: True.
-        """
+    def init_weights(self, pretrained=None, strict=False):
+        """Init weights for models (strict=False by default to allow new CSA keys)."""
         if isinstance(pretrained, str):
             logger = get_root_logger()
             load_checkpoint(self, pretrained, strict=strict, logger=logger, revise_keys=[(r'^generator\.', '')])
+            if self.freeze_backbone:
+                self.freeze_for_csa_finetune()
         elif pretrained is not None:
             raise TypeError(f'"pretrained" must be a str or None. '
                             f'But received {type(pretrained)}.')

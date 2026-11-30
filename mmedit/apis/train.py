@@ -233,7 +233,7 @@ def _dist_train(model,
     if cfg.resume_from:
         runner.resume(cfg.resume_from)
     elif cfg.load_from:
-        runner.load_checkpoint(cfg.load_from)
+        runner.load_checkpoint(cfg.load_from, strict=cfg.get('strict_load', False))
     runner.run(data_loaders, cfg.workflow, cfg.total_iters)
 
 
@@ -357,5 +357,5 @@ def _non_dist_train(model,
     if cfg.resume_from:
         runner.resume(cfg.resume_from)
     elif cfg.load_from:
-        runner.load_checkpoint(cfg.load_from)
+        runner.load_checkpoint(cfg.load_from, strict=cfg.get('strict_load', False))
     runner.run(data_loaders, cfg.workflow, cfg.total_iters)

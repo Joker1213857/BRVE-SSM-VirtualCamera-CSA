@@ -9,6 +9,7 @@ from mmedit.core import psnr, ssim, tensor2img
 from ..base import BaseModel
 from ..builder import build_backbone, build_loss
 from ..registry import MODELS
+from ..backbones.bounded_camera import BoundedCamera
 
 import pdb
 
@@ -51,6 +52,13 @@ class BasicRestorer(BaseModel):
 
         # loss
         self.pixel_loss = build_loss(pixel_loss)
+        
+        self.use_virtual_noise = train_cfg.get('use_virtual_noise', False) if train_cfg is not None else False  # 开启虚拟相机预训练
+        # 历史权重仍可测试；合成训练仅支持新的“真实+标定”路径。
+        if self.use_virtual_noise and (train_cfg.get('bounded_camera', False) or
+                                       getattr(self.generator, 'camera_bank', False)):
+            self.noise_generator = BoundedCamera(mix_global_condition=train_cfg.get('mix_global_condition', False),
+                                                 include_sidd=self.generator.include_sidd)
 
     def init_weights(self, pretrained=None):
         """Init weights for models.
@@ -72,6 +80,19 @@ class BasicRestorer(BaseModel):
             kwargs (dict): Other arguments.
         """
 
+        # 真实相机可按 ISO 使用外部标定表；无表则走盲模式，绝不从 GT 估参。
+        cfg = (self.test_cfg if test_mode else self.train_cfg) or {}
+        table = cfg.get('camera_by_iso')
+        if table is not None and kwargs.get('camera_params') is None:
+            params = []
+            for item in kwargs['meta']:
+                scene = item['key'].split('/')[0]
+                iso = scene.rpartition('_ISO')[2]
+                if iso not in table:
+                    raise ValueError(f'Missing camera calibration for {scene}')
+                params.append(table[iso])
+            kwargs['camera_params'] = params
+
         if test_mode:
             return self.forward_test(lq, gt, **kwargs)
 
@@ -87,8 +108,15 @@ class BasicRestorer(BaseModel):
         Returns:
             Tensor: Output tensor.
         """
+        camera_params = kwargs.get("camera_params")
+        if self.use_virtual_noise and hasattr(self, 'noise_generator'):
+            return self.noise_generator.paired_step(self.generator, self.pixel_loss, lq, gt, camera_params,
+                                                    conditioned=self.generator.camera_bank)
+        if self.use_virtual_noise:
+            raise ValueError('Synthetic training requires the calibrated mixed-camera config')
+
         losses = dict()
-        output = self.generator(lq)
+        output = self.generator(lq) if camera_params is None else self.generator(lq, camera_params=camera_params)
         loss_pix = self.pixel_loss(output, gt)
         losses['loss_pix'] = loss_pix
         outputs = dict(

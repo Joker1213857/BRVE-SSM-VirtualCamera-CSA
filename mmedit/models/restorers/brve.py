@@ -103,7 +103,7 @@ class BRVE(BasicRestorer):
                 for k, v in self.generator.named_parameters():
                     if ('spynet' in k) or ('edvr' in k) or ('pwcnet' in k):
                         v.requires_grad_(False)
-        elif self.step_counter == self.fix_iter:
+        elif self.step_counter == self.fix_iter and not getattr(self.generator, 'freeze_backbone', False):
             # train all the parameters
             self.generator.requires_grad_(True)
 
@@ -111,7 +111,8 @@ class BRVE(BasicRestorer):
         loss, log_vars = self.parse_losses(outputs.pop('losses'))
 
         # optimize
-        optimizer['generator'].zero_grad()
+        # Adam 对 grad=None 的未选相机跳过更新，不会被上一步的动量带动。
+        optimizer['generator'].zero_grad(set_to_none=True)
         loss.backward()
         optimizer['generator'].step()
 
@@ -202,7 +203,7 @@ class BRVE(BasicRestorer):
                      meta=None,
                      save_image=False,
                      save_path=None,
-                     iteration=None):
+                     iteration=None, camera_params=None):
         """Testing forward function.
 
         Args:
@@ -218,21 +219,54 @@ class BRVE(BasicRestorer):
         """
         with torch.no_grad():
             b, t, c, h, w = lq.shape
-            output = torch.zeros((b, t, 4, h, w))
-            for i in range(0, t, self.clip_length):
-                print(i, i+self.clip_length)
-                if self.test_cfg is not None and self.test_cfg.get('pad', None):
-                    pad = self.test_cfg['pad']
-                    output[:, i:i+self.clip_length] = self.pad2D_test(lq[:, i:i+self.clip_length], pad)
-                # output[:, i:i+self.clip_length] = self.generator(lq[:, i:i+self.clip_length])[:, :, :, :h, :w]
-                elif self.test_cfg is not None and self.test_cfg.get('tile', None):
-                    tile = self.test_cfg['tile']
-                    tile_overlap = self.test_cfg['tile_overlap']
-                    output[:, i:i+self.clip_length] = self.tile2D_test(lq[:, i:i+self.clip_length], tile, tile_overlap)
+            cfg = self.test_cfg or {}
+
+            # 每个窗口、每个图块共用同一段视频的参数；不给时保持原调用。
+            condition = {} if camera_params is None else dict(camera_params=camera_params)
+            win = cfg.get('temporal_window', self.clip_length)
+            overlap = cfg.get('temporal_overlap', 0)
+
+            if not isinstance(win, int) or not isinstance(overlap, int):
+                raise ValueError('Temporal window and overlap must be integers')
+            if win < 2 or not 0 <= overlap < win:
+                raise ValueError('Require win >= 2 and 0 <= overlap < win')
+            if t < 2:
+                raise ValueError('Video evaluation requires at least 2 frames')
+
+            if t <= win:
+                starts = [0]
+            else:
+                starts = list(range(0, t - win + 1, win - overlap))
+                if starts[-1] != t - win:
+                    starts.append(t - win)
+
+            # 在 CPU 累加，避免把整段输出长期放在显存里。
+            output = torch.zeros((b, t, 4, h, w), dtype=lq.dtype)
+            count = torch.zeros((1, t, 1, 1, 1), dtype=lq.dtype)
+
+            for start in starts:
+                end = min(start + win, t)
+                clip = lq[:, start:end].contiguous()
+
+                if cfg.get('pad', None):
+                    pred = self.pad2D_test(clip, cfg['pad'], **condition)
+                elif cfg.get('tile', None):
+                    pred = self.tile2D_test(
+                        clip, cfg['tile'], cfg['tile_overlap'], **condition
+                    )
                 else:
-                    output[:, i:i+self.clip_length] = self.generator(lq[:, i:i+self.clip_length])
-            output = output[:, :t, :, :, :]
-            print(output.shape)
+                    pred = self.generator(clip, **condition)
+
+                if pred.shape != (b, end - start, 4, h, w):
+                    raise RuntimeError(f'Unexpected output shape: {pred.shape}')
+
+                output[:, start:end] += pred.cpu()
+                count[:, start:end] += 1
+
+            if not torch.all(count > 0):
+                raise RuntimeError('Temporal windows left uncovered frames')
+
+            output = output / count
 
         # If the GT is an image (i.e. the center frame), the output sequence is
         # turned to an image.
@@ -267,6 +301,8 @@ class BRVE(BasicRestorer):
         out_format = self.test_cfg.get('gt_format', 'rgb')
         used_isp = self.test_cfg.get('used_isp', 'simple_isp')
         ISP_info_path = self.test_cfg.get('isp_info_path', "datasets/LLRVD/ISP_info")
+        if used_isp not in ('simple_isp', 'LLRVD_isp'):
+            raise ValueError('Configure the camera ISP before saving RGB images')
         folder_name = meta[0]['key'].split('/')[0]
         gain = meta[0]['key'].split('/')[1]
         
@@ -303,7 +339,7 @@ class BRVE(BasicRestorer):
         
         video.release()
 
-    def pad2D_test(self, lq, pad):
+    def pad2D_test(self, lq, pad, **condition):
         mod_pad_h, mod_pad_w = 0, 0
         b, t, c, h, w = lq.size()
         if h % pad != 0:
@@ -311,18 +347,16 @@ class BRVE(BasicRestorer):
         if w % pad != 0:
             mod_pad_w = pad - w % pad
         img = F.pad(lq, (0, mod_pad_w, 0, mod_pad_h), 'constant')
-        print(img.size())
-        output = self.generator(img)
-        print(output.shape)
-        print(output[:, :, :, 0:h, 0:w].shape)
+        output = self.generator(img.contiguous(), **condition)
         return output[:, :, :, 0:h, 0:w]
     
-    def tile2D_test(self, lq, tile, tile_overlap):
+    def tile2D_test(self, lq, tile, tile_overlap, **condition):
         # test the image tile by tile
         b, t, c, h, w = lq.shape
         tile = min(tile, h, w)
         # assert tile % 8 == 0, "tile size should be multiple of 8"
-        tile_overlap = tile_overlap
+        if tile < 1 or not 0 <= tile_overlap < tile:
+            raise ValueError('Require 0 <= tile_overlap < min(tile, H, W)')
 
         stride = tile - tile_overlap
         h_idx_list = list(range(0, h-tile, stride)) + [h-tile]
@@ -333,14 +367,14 @@ class BRVE(BasicRestorer):
         for h_idx in h_idx_list:
             for w_idx in w_idx_list:
                 in_patch = lq[..., h_idx:h_idx+tile, w_idx:w_idx+tile]
-                out_patch = self.generator(in_patch)
+                # Both backbones downsample spatially; pad every edge tile.
+                out_patch = self.pad2D_test(in_patch.contiguous(), 8, **condition)
                 out_patch_mask = torch.ones_like(out_patch)
 
                 E[..., h_idx:(h_idx+tile), w_idx:(w_idx+tile)].add_(out_patch)
                 W[..., h_idx:(h_idx+tile), w_idx:(w_idx+tile)].add_(out_patch_mask)
         restored = E.div_(W)
 
-        print(restored.shape)
         
         return restored
 

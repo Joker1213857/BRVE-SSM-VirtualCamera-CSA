@@ -162,3 +162,13 @@ cython_debug/
 /pretrained_models/
 /test_results/
 /datasets/
+
+# Local experiments and private checkpoints
+/work_dirs/
+/baseline-llrvd-*/
+.vscode/
+cleanup_manifest_*.txt
+*.pth
+*.pth.tar
+*.ckpt
+*.zip

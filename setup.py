@@ -214,6 +214,7 @@ if __name__ == '__main__':
         'inpainting, matting, SISR, RefSR, VSR, GAN, VFI',
         url='https://github.com/open-mmlab/mmediting',
         packages=find_packages(exclude=('configs', 'tools', 'demo')),
+        package_data={'mmedit.models.backbones': ['camera_iso.csv']},
         include_package_data=True,
         classifiers=[
             'Development Status :: 4 - Beta',

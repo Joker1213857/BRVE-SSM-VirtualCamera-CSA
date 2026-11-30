@@ -140,8 +140,14 @@ class LLRVDDataset(BaseDataset):
             gt_path = osp.join(self.gt_folder, scene)
             
             # sequence_length = len(glob.glob(osp.join(gt_path, "*.tiff")))
-            ratios = [r.split('/')[-1] for r in glob.glob(osp.join(lq_scene_path, "*"))]
+            ratios = sorted(
+                osp.basename(osp.normpath(p))
+                for p in glob.glob(osp.join(lq_scene_path, '*'))
+                if osp.isdir(p)
+            )
             
+            if not ratios:
+                raise ValueError(f'No LQ ratio directories found for scene {scene}')
             num_input_frames = self.num_input_frames
             
             for ratio in ratios:
@@ -175,7 +181,7 @@ class LLRVDDataset(BaseDataset):
 
         if self.memorize:
             if self.lq_data[lqp] is None:
-                print(f'{dist.get_rank()}/{dist.get_world_size()} loading {lqp}')
+                if dist.is_initialized(): print(f'{dist.get_rank()}/{dist.get_world_size()} loading {lqp}')
                 self.lq_data[lqp] = np.load(osp.join(lqp, "lq.npy"), mmap_mode='r')
             
             if self.gt_data[gtp] is None:
@@ -188,6 +194,11 @@ class LLRVDDataset(BaseDataset):
             results['lq'] = np.load(osp.join(lqp, "lq.npy"), mmap_mode='r')
             results['gt'] = np.load(osp.join(gtp, "gt.npy"), mmap_mode='r')
 
+        lq, gt = results['lq'], results['gt']
+        if (lq.ndim != 4 or lq.shape != gt.shape or
+                lq.shape[-1] != 4 or lq.shape[0] < 2):
+            raise ValueError(
+                f'Expected matching (T,H,W,4), T >= 2; got {lq.shape}, {gt.shape}')
         results['sequence_length'] = results['gt'].shape[0]
             
         return self.pipeline(results)
@@ -208,7 +219,7 @@ class LLRVDDataset(BaseDataset):
 
         if self.memorize:
             if self.lq_data[lqp] is None:
-                print(f'{dist.get_rank()}/{dist.get_world_size()} loading {lqp}')
+                if dist.is_initialized(): print(f'{dist.get_rank()}/{dist.get_world_size()} loading {lqp}')
                 self.lq_data[lqp] = np.load(osp.join(lqp, "lq.npy"), mmap_mode='r')
             
             if self.gt_data[gtp] is None:
@@ -221,11 +232,16 @@ class LLRVDDataset(BaseDataset):
             results['lq'] = np.load(osp.join(lqp, "lq.npy"), mmap_mode='r')
             results['gt'] = np.load(osp.join(gtp, "gt.npy"), mmap_mode='r')
         
+        lq, gt = results['lq'], results['gt']
+        if (lq.ndim != 4 or lq.shape != gt.shape or
+                lq.shape[-1] != 4 or lq.shape[0] < 2):
+            raise ValueError(
+                f'Expected matching (T,H,W,4), T >= 2; got {lq.shape}, {gt.shape}')
         results['sequence_length'] = results['gt'].shape[0]
             
         return self.pipeline(results)
     
-    def evaluate(self, results, logger=None):
+    def evaluate(self, results, logger=None, **kwargs):
         """Evaluate with different metrics.
 
         Args:
@@ -240,9 +256,11 @@ class LLRVDDataset(BaseDataset):
             'The length of results is not equal to the dataset len: '
             f'{len(results)} != {len(self)}')
         
-        ratio_result = {'100': defaultdict(list), "125": defaultdict(list), "160": defaultdict(list),
-                        "200": defaultdict(list), "250": defaultdict(list), "320": defaultdict(list)}
+        # ratio_result = {'100': defaultdict(list), "125": defaultdict(list), "160": defaultdict(list),
+        #                 "200": defaultdict(list), "250": defaultdict(list), "320": defaultdict(list)}
 
+        ratio_result = defaultdict(lambda: defaultdict(list))
+        
         for res in results:
             ratio = res['gain']
             for metric, val in res['eval_result'].items():
